@@ -2495,6 +2495,79 @@ mod tests {
         }
     }
 
+    /// A drain submitted through `Admin` waits for the embedded compactor's next poll, an hour
+    /// away here; `Db::wake_compactor` runs that poll at once. A database without an embedded
+    /// compactor has none to wake.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_wake_compactor_applies_a_submitted_drain() {
+        let os: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = "/tmp/test_wake_compactor_applies_a_submitted_drain";
+        let mut compactor = compactor_options();
+        compactor.poll_interval = Duration::from_secs(3600);
+        let mut options = db_options(Some(compactor));
+        options.flush_interval = None;
+        let db = Db::builder(path, os.clone())
+            .with_settings(options)
+            .with_segment_extractor(Arc::new(FixedThreeBytePrefixExtractor))
+            .build()
+            .await
+            .unwrap();
+        put_and_flush_memtable(&db, b"aaa-001", b"v1").await;
+        put_and_flush_memtable(&db, b"bbb-001", b"v2").await;
+        let sources = read_db_state_core(&db)
+            .segments
+            .iter()
+            .find(|segment| segment.prefix.as_ref() == b"aaa")
+            .expect("segment aaa")
+            .tree
+            .l0
+            .iter()
+            .map(|view| SourceId::SstView(view.id))
+            .collect();
+        let admin = crate::admin::AdminBuilder::new(path, os.clone()).build();
+        let drain = admin
+            .submit_compaction(CompactionSpec::drain_segment(
+                Bytes::from_static(b"aaa"),
+                sources,
+            ))
+            .await
+            .unwrap();
+
+        let drain_id = drain.id();
+        assert!(db.wake_compactor());
+        let completed = run_for(Duration::from_secs(10), || {
+            let admin = &admin;
+            async move {
+                let status = admin
+                    .read_compaction(drain_id, None)
+                    .await
+                    .unwrap()
+                    .map(|compaction| compaction.status());
+                (status == Some(CompactionStatus::Completed)).then_some(())
+            }
+        })
+        .await;
+        assert!(
+            completed.is_some(),
+            "the woken compactor did not apply the drain"
+        );
+        db.refresh_manifest().await.unwrap();
+        let aaa = read_db_state_core(&db)
+            .segments
+            .into_iter()
+            .find(|segment| segment.prefix.as_ref() == b"aaa");
+        assert!(aaa.is_none_or(|segment| segment.tree.is_empty()));
+        db.close().await.unwrap();
+
+        let plain = Db::builder("/tmp/test_wake_compactor_without_one", os)
+            .with_settings(db_options(None))
+            .build()
+            .await
+            .unwrap();
+        assert!(!plain.wake_compactor());
+        plain.close().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_compactor_drains_segment() {
         let os = Arc::new(InMemory::new());

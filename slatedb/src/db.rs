@@ -32,7 +32,7 @@ use fail_parallel::{fail_point, FailPointRegistry};
 use object_store::path::Path;
 use object_store::{parse_url_opts, ObjectStore};
 
-use crate::compactor::COMPACTOR_TASK_NAME;
+use crate::compactor::{CompactorMessage, COMPACTOR_TASK_NAME};
 use crate::db_transaction::DbTransaction;
 use crate::dispatcher::MessageHandlerExecutor;
 use crate::garbage_collector::GC_TASK_NAME;
@@ -601,6 +601,8 @@ impl DbInner {
 pub struct Db {
     pub(crate) inner: Arc<DbInner>,
     task_executor: Arc<MessageHandlerExecutor>,
+    /// Wakes the embedded compactor, if this database runs one ([`Db::wake_compactor`]).
+    compactor_tx: Option<async_channel::Sender<CompactorMessage>>,
 }
 
 impl Db {
@@ -1846,6 +1848,27 @@ impl Db {
             .refresh_manifest()
             .await
             .map_err(Into::into)
+    }
+
+    /// Wakes this database's embedded compactor to poll now rather than at its next
+    /// `poll_interval` tick: it reads the manifest and the compactions, commits finished ones,
+    /// schedules new ones, and validates the ones submitted through
+    /// [`Admin::submit_compaction`](crate::admin::Admin::submit_compaction), applying segment
+    /// drains among them.
+    ///
+    /// Returns once the poll is queued, not done: watch the manifest or the compactions for its
+    /// effects. A poll already queued and not yet started covers this call. Returns `false`, doing
+    /// nothing, when this database runs no embedded compactor (none configured, or one runs
+    /// elsewhere) or it has stopped.
+    pub fn wake_compactor(&self) -> bool {
+        let Some(tx) = &self.compactor_tx else {
+            return false;
+        };
+        if tx.is_closed() {
+            return false;
+        }
+        // Only wakes travel on this channel: one still queued polls after this call.
+        !tx.is_empty() || tx.try_send(CompactorMessage::PollManifest).is_ok()
     }
 
     /// Begin a new transaction with the specified isolation level.

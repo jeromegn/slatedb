@@ -807,6 +807,7 @@ impl<P: Into<Path>> DbBuilder<P> {
             })
         });
 
+        let mut compactor_tx = None;
         if let Some(mut compactor_builder) = compactor_builder {
             compactor_builder.options.metric_level = compactor_builder
                 .options
@@ -849,6 +850,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                 compactor_handlers.rx,
                 &tokio_handle,
             )?;
+            compactor_tx = Some(compactor_handlers.tx);
             if let Some((worker_handler, worker_rx)) = compactor_handlers.worker {
                 task_executor.add_handler(
                     COMPACTION_WORKER_TASK_NAME.to_string(),
@@ -950,6 +952,7 @@ impl<P: Into<Path>> DbBuilder<P> {
         Ok(Db {
             inner,
             task_executor,
+            compactor_tx,
         })
     }
 }
@@ -1301,6 +1304,8 @@ pub(crate) struct CompactorHandlers {
     pub(crate) handler: CompactorEventHandler,
     /// Receiver for the coordinator's messages.
     pub(crate) rx: async_channel::Receiver<CompactorMessage>,
+    /// Sender of the coordinator's messages, to wake it before its next tick.
+    pub(crate) tx: async_channel::Sender<CompactorMessage>,
     /// The embedded worker handler and its receiver, present when
     /// [`CompactorOptions::worker`] is `Some`.
     pub(crate) worker: Option<(
@@ -1584,7 +1589,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         let scheduler_supplier = self
             .scheduler_supplier
             .unwrap_or(Arc::new(SizeTieredCompactionSchedulerSupplier));
-        let (_tx, rx) = async_channel::unbounded();
+        let (tx, rx) = async_channel::unbounded();
         let scheduler = Arc::from(scheduler_supplier.compaction_scheduler(&options));
         let stats = Arc::new(CompactionStats::new(&recorder));
         let handler = CompactorEventHandler::new(
@@ -1619,6 +1624,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         Ok(CompactorHandlers {
             handler,
             rx,
+            tx,
             worker,
         })
     }
