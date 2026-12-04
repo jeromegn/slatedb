@@ -2058,8 +2058,8 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
         self
     }
 
-    /// Attaches a synchronous [`WriteObserver`] that receives replayed WAL writes and unreplayed
-    /// L0 changed ranges on the manifest poller task.
+    /// Attaches a synchronous [`WriteObserver`] that receives replayed WAL writes, and the changed
+    /// ranges of unreplayed L0 SSTs and drained segments, on the manifest poller task.
     ///
     /// SlateDB owns the observer and drops it when the reader stops. See [`crate::write_observer`]
     /// for lifecycle and threading guarantees.

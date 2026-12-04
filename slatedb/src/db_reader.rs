@@ -572,8 +572,10 @@ impl DbReaderInner {
         let prev_state = Arc::clone(&self.state.read());
         let mut prev_seq = self.oracle.last_committed_seq();
         let new_l0_seq = new_state.core().last_l0_seq;
+        let drained = drained_segments(prev_state.core(), new_state.core());
+        let mut marked_all = false;
         if new_l0_seq > prev_seq {
-            match unreplayed_l0_ranges(prev_state.core(), new_state.core()) {
+            match unreplayed_l0_ranges(prev_state.core(), new_state.core(), &drained) {
                 Some(owned) => {
                     let ranges: Vec<KeyRange<'_>> =
                         owned.iter().map(KeyRange::from_bytes_range).collect();
@@ -581,6 +583,7 @@ impl DbReaderInner {
                 }
                 None => {
                     observer.mark_changed(new_l0_seq, &[KeyRange::all()]);
+                    marked_all = true;
                 }
             }
             prev_seq = new_l0_seq;
@@ -593,6 +596,17 @@ impl DbReaderInner {
         let final_seq = new_state.seq();
         if final_seq > last_written {
             observer.write(final_seq, &[]);
+        }
+        // A drain takes keys away without a write and without advancing the sequence number:
+        // mark the drained segments changed at the new state's sequence number, the newest the
+        // observer has seen.
+        if !drained.is_empty() && !marked_all {
+            let owned: Vec<BytesRange> = drained
+                .iter()
+                .map(|prefix| BytesRange::from_prefix(prefix))
+                .collect();
+            let ranges: Vec<KeyRange<'_>> = owned.iter().map(KeyRange::from_bytes_range).collect();
+            observer.mark_changed(final_seq.max(last_written), &ranges);
         }
     }
 
@@ -1030,13 +1044,63 @@ impl DbReaderInner {
     }
 }
 
-fn unreplayed_l0_ranges(prev: &ManifestCore, new: &ManifestCore) -> Option<Vec<BytesRange>> {
+/// The prefixes of the segments whose keys `new` dropped without rewriting them: an RFC 0024
+/// drain took L0 SSTs or sorted runs out of them, and they hold no sorted run that `prev` did not
+/// hold as is. A compaction of a segment always adds a sorted run or changes one (even when it
+/// writes nothing, or moves SSTs without rewriting them), so it is never taken for a drain.
+///
+/// A drain and a compaction of the same segment between `prev` and `new` look like a
+/// compaction: the segment is not listed.
+fn drained_segments(prev: &ManifestCore, new: &ManifestCore) -> Vec<Bytes> {
+    let mut drained = Vec::new();
+    for prev_seg in &prev.segments {
+        let prev_tree = prev_seg.tree.as_ref();
+        let new_tree = new
+            .segments
+            .iter()
+            .find(|s| s.prefix == prev_seg.prefix)
+            .map(|s| s.tree.as_ref());
+        let (new_l0, new_runs) = match new_tree {
+            Some(new_tree) if std::ptr::eq(new_tree, prev_tree) => continue,
+            Some(new_tree) => (Some(&new_tree.l0), new_tree.compacted.as_slice()),
+            None => (None, &[][..]),
+        };
+        if !new_runs.iter().all(|run| prev_tree.compacted.contains(run)) {
+            continue;
+        }
+        let new_l0_ids: HashSet<ulid::Ulid> =
+            new_l0.into_iter().flatten().map(|view| view.id).collect();
+        let lost_l0 = prev_tree
+            .l0
+            .iter()
+            .any(|view| !new_l0_ids.contains(&view.id));
+        let lost_runs = prev_tree.compacted.len() > new_runs.len();
+        if lost_l0 || lost_runs {
+            drained.push(prev_seg.prefix.clone());
+        }
+    }
+    drained
+}
+
+/// The key ranges of the L0 SSTs in `new` that the reader did not replay from `prev`'s state,
+/// or `None` if it cannot isolate them: a compaction may have moved some of them out of L0.
+/// Segments in `drained` ([`drained_segments`]) gained no sorted run, so their new L0 SSTs are
+/// still listed, and the ones drained are gone with the rest of the segment.
+fn unreplayed_l0_ranges(
+    prev: &ManifestCore,
+    new: &ManifestCore,
+    drained: &[Bytes],
+) -> Option<Vec<BytesRange>> {
     if new.tree.last_compacted_l0_sst_view_id != prev.tree.last_compacted_l0_sst_view_id
         || new.tree.compacted != prev.tree.compacted
     {
         return None;
     }
-    for prev_seg in &prev.segments {
+    for prev_seg in prev
+        .segments
+        .iter()
+        .filter(|s| !drained.contains(&s.prefix))
+    {
         let new_seg = new.segments.iter().find(|s| s.prefix == prev_seg.prefix)?;
         if new_seg.tree.last_compacted_l0_sst_view_id != prev_seg.tree.last_compacted_l0_sst_view_id
             || new_seg.tree.compacted != prev_seg.tree.compacted
@@ -4059,6 +4123,294 @@ mod tests {
             inner.should_reestablish_checkpoint(&latest),
             "segment drain marker should retire the snapshot"
         );
+    }
+
+    /// Segment fixtures for the drain tests: an SST view with id `id` holding keys `first` to
+    /// `last`, and segment trees of such views.
+    mod drain_fixtures {
+        use std::{collections::VecDeque, sync::Arc};
+
+        use bytes::Bytes;
+
+        use crate::{
+            db_state::{SortedRun, SsTableHandle, SsTableId, SsTableInfo, SsTableView},
+            format::sst::SST_FORMAT_VERSION_LATEST,
+            manifest::{LsmTreeState, ManifestCore, Segment},
+        };
+
+        pub(super) fn view(id: u64, first: &str, last: &str) -> SsTableView {
+            SsTableView::identity(SsTableHandle::new(
+                SsTableId::from(ulid::Ulid::from_parts(id, 0)),
+                SST_FORMAT_VERSION_LATEST,
+                SsTableInfo {
+                    first_entry: Some(Bytes::copy_from_slice(first.as_bytes())),
+                    last_entry: Some(Bytes::copy_from_slice(last.as_bytes())),
+                    ..SsTableInfo::default()
+                },
+            ))
+        }
+
+        pub(super) fn run(id: u32, views: Vec<SsTableView>) -> SortedRun {
+            SortedRun::new(id, views)
+        }
+
+        /// A segment tree; `watermark` is the newest L0 view id a compaction or drain took.
+        pub(super) fn tree(
+            watermark: Option<u64>,
+            l0: Vec<SsTableView>,
+            compacted: Vec<SortedRun>,
+        ) -> LsmTreeState {
+            LsmTreeState {
+                last_compacted_l0_sst_view_id: watermark.map(|id| ulid::Ulid::from_parts(id, 0)),
+                last_compacted_l0_sst_id: watermark.map(|id| ulid::Ulid::from_parts(id, 0)),
+                l0: VecDeque::from(l0),
+                compacted,
+            }
+        }
+
+        pub(super) fn core(segments: Vec<(&'static str, LsmTreeState)>) -> ManifestCore {
+            let mut core = ManifestCore::new();
+            core.segment_extractor_name = Some("day".into());
+            core.segments = segments
+                .into_iter()
+                .map(|(prefix, tree)| Segment {
+                    prefix: Bytes::from_static(prefix.as_bytes()),
+                    tree: Arc::new(tree),
+                })
+                .collect();
+            core
+        }
+
+        /// Day 0 with two L0 views and a sorted run, and day 1 with one L0 view.
+        pub(super) fn two_days() -> ManifestCore {
+            core(vec![
+                (
+                    "day=0/",
+                    tree(
+                        Some(1),
+                        vec![view(3, "day=0/c", "day=0/d"), view(2, "day=0/a", "day=0/b")],
+                        vec![run(0, vec![view(1, "day=0/a", "day=0/z")])],
+                    ),
+                ),
+                (
+                    "day=1/",
+                    tree(None, vec![view(4, "day=1/a", "day=1/b")], vec![]),
+                ),
+            ])
+        }
+    }
+
+    /// Drains take L0 views or sorted runs out of a segment and add no sorted run; compactions
+    /// add or change one (writing nothing, or moving views without rewriting them).
+    #[test]
+    fn drained_segments_should_tell_drains_from_compactions() {
+        use super::drained_segments;
+        use drain_fixtures::*;
+
+        let prev = two_days();
+        let day1 = || {
+            (
+                "day=1/",
+                tree(None, vec![view(4, "day=1/a", "day=1/b")], vec![]),
+            )
+        };
+        let drained = |new: ManifestCore| -> Vec<Bytes> { drained_segments(&prev, &new) };
+        let day0 = vec![Bytes::from_static(b"day=0/")];
+
+        assert!(drained(prev.clone()).is_empty(), "nothing changed");
+        // The writer pruned the drained segment.
+        assert_eq!(drained(core(vec![day1()])), day0);
+        // A drain marker: the segment is empty, its watermark at the newest drained L0.
+        assert_eq!(
+            drained(core(vec![
+                ("day=0/", tree(Some(3), vec![], vec![])),
+                day1()
+            ])),
+            day0
+        );
+        // A drain that left an L0 view flushed after it was submitted.
+        let late = view(5, "day=0/e", "day=0/e");
+        assert_eq!(
+            drained(core(vec![
+                ("day=0/", tree(Some(3), vec![late.clone()], vec![])),
+                day1()
+            ])),
+            day0
+        );
+        // A drain of the sorted run only, or of the L0 views only.
+        let l0 = || vec![view(3, "day=0/c", "day=0/d"), view(2, "day=0/a", "day=0/b")];
+        assert_eq!(
+            drained(core(vec![("day=0/", tree(Some(1), l0(), vec![])), day1()])),
+            day0
+        );
+        let run0 = || vec![run(0, vec![view(1, "day=0/a", "day=0/z")])];
+        assert_eq!(
+            drained(core(vec![
+                ("day=0/", tree(Some(3), vec![], run0())),
+                day1()
+            ])),
+            day0
+        );
+        // New L0 views alone drop nothing.
+        let mut more = l0();
+        more.insert(0, late.clone());
+        assert!(drained(core(vec![("day=0/", tree(Some(1), more, run0())), day1()])).is_empty());
+
+        // A compaction of the L0 views into a new sorted run.
+        let compacted = vec![
+            run(1, vec![view(6, "day=0/a", "day=0/d")]),
+            run(0, vec![view(1, "day=0/a", "day=0/z")]),
+        ];
+        assert!(drained(core(vec![
+            ("day=0/", tree(Some(3), vec![], compacted)),
+            day1()
+        ]))
+        .is_empty());
+        // A compaction of everything into the sorted run's id.
+        let rewritten = vec![run(0, vec![view(7, "day=0/a", "day=0/z")])];
+        assert!(drained(core(vec![
+            ("day=0/", tree(Some(3), vec![], rewritten)),
+            day1()
+        ]))
+        .is_empty());
+        // A compaction that wrote nothing (every row deleted or expired).
+        let empty = vec![run(0, vec![])];
+        assert!(drained(core(vec![("day=0/", tree(Some(3), vec![], empty)), day1()])).is_empty());
+        // A trivial move of the L0 views into a sorted run.
+        let moved = vec![
+            run(
+                1,
+                vec![view(2, "day=0/a", "day=0/b"), view(3, "day=0/c", "day=0/d")],
+            ),
+            run(0, vec![view(1, "day=0/a", "day=0/z")]),
+        ];
+        assert!(drained(core(vec![("day=0/", tree(Some(3), vec![], moved)), day1()])).is_empty());
+        // A segment that was already an empty drain marker drops nothing more.
+        let marker = core(vec![("day=0/", tree(Some(3), vec![], vec![])), day1()]);
+        assert!(drained_segments(&marker, &core(vec![day1()])).is_empty());
+    }
+
+    /// The reader marks a drained segment's range changed, at the new state's sequence number
+    /// and after its writes, and nothing for a compaction. A drain next to an L0 jump keeps the
+    /// L0 ranges exact; a compaction next to one still marks everything.
+    #[test]
+    fn feed_write_observer_should_mark_drained_segments() {
+        use crate::write_observer::{KeyRange, WriteObserver};
+        use drain_fixtures::*;
+        use std::ops::Bound;
+
+        type OwnedRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+        #[derive(Debug, PartialEq)]
+        enum Event {
+            Write(u64),
+            Mark(u64, Vec<OwnedRange>),
+        }
+        #[derive(Default)]
+        struct Recorder(Vec<Event>);
+        impl WriteObserver for Recorder {
+            fn write(&mut self, seq: u64, _entries: &[RowEntry]) {
+                self.0.push(Event::Write(seq));
+            }
+            fn mark_changed(&mut self, seq: u64, ranges: &[KeyRange<'_>]) {
+                let owned = ranges
+                    .iter()
+                    .map(|r| (r.start.map(<[u8]>::to_vec), r.end.map(<[u8]>::to_vec)))
+                    .collect();
+                self.0.push(Event::Mark(seq, owned));
+            }
+        }
+        let key = |k: &str| k.as_bytes().to_vec();
+        let prefix = |p: &str, end: &str| (Bound::Included(key(p)), Bound::Excluded(key(end)));
+        let all = (Bound::Unbounded, Bound::Unbounded);
+
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from(format!("/tmp/test_reader_drain_marks_{}", Uuid::new_v4()));
+        let test_provider = TestProvider::new(path, Arc::clone(&object_store));
+        let inner = build_db_reader_inner(&test_provider, &two_days());
+        // The reader's state holds a replayed row at seq 10, and its oracle is at 0, so each
+        // fed state also replays a write at 10.
+        let feed = |core: ManifestCore| -> Vec<Event> {
+            let mut newer = ReaderState::clone(&inner.state.read());
+            newer.manifest.core = core;
+            let mut recorder = Recorder::default();
+            inner.feed_write_observer(&newer, &mut recorder);
+            recorder.0
+        };
+        let day1 = || {
+            (
+                "day=1/",
+                tree(None, vec![view(4, "day=1/a", "day=1/b")], vec![]),
+            )
+        };
+
+        // A drain: one mark of the segment's range, after the write.
+        assert_eq!(
+            feed(core(vec![day1()])),
+            vec![
+                Event::Write(10),
+                Event::Mark(10, vec![prefix("day=0/", "day=00")])
+            ]
+        );
+        assert_eq!(
+            feed(core(vec![
+                ("day=0/", tree(Some(3), vec![], vec![])),
+                day1()
+            ])),
+            vec![
+                Event::Write(10),
+                Event::Mark(10, vec![prefix("day=0/", "day=00")])
+            ]
+        );
+        // A compaction of the segment: no mark.
+        let compacted = || {
+            (
+                "day=0/",
+                tree(
+                    Some(3),
+                    vec![],
+                    vec![
+                        run(1, vec![view(6, "day=0/a", "day=0/d")]),
+                        run(0, vec![view(1, "day=0/a", "day=0/z")]),
+                    ],
+                ),
+            )
+        };
+        assert_eq!(
+            feed(core(vec![compacted(), day1()])),
+            vec![Event::Write(10)]
+        );
+
+        // An L0 flushed into day 1 at seq 20 that the reader did not replay, next to a drain of
+        // day 0: the L0's own range, then the drained segment's.
+        let flushed = || {
+            (
+                "day=1/",
+                tree(
+                    None,
+                    vec![view(8, "day=1/c", "day=1/d"), view(4, "day=1/a", "day=1/b")],
+                    vec![],
+                ),
+            )
+        };
+        let mut jump = core(vec![flushed()]);
+        jump.last_l0_seq = 20;
+        assert_eq!(
+            feed(jump),
+            vec![
+                Event::Mark(
+                    20,
+                    vec![(
+                        Bound::Included(key("day=1/c")),
+                        Bound::Included(key("day=1/d"))
+                    )]
+                ),
+                Event::Mark(20, vec![prefix("day=0/", "day=00")]),
+            ]
+        );
+        // The same L0 next to a compaction of day 0: everything, once.
+        let mut jump = core(vec![compacted(), flushed()]);
+        jump.last_l0_seq = 20;
+        assert_eq!(feed(jump), vec![Event::Mark(20, vec![all])]);
     }
 
     #[tokio::test]

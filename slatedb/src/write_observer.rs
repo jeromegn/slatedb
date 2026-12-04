@@ -59,7 +59,10 @@
 //!   [`DbBuilder::build`](crate::DbBuilder::build) rejects configuring an embedded compaction
 //!   filter, or both a segment extractor and an embedded custom compaction scheduler, with a
 //!   [`WriteObserver`]. Do not run standalone compactors or workers with compaction filters or
-//!   segment drains against an observed database.
+//!   segment drains against an observed database. A caller that submits segment drains itself
+//!   (through [`Admin::submit_compaction`](crate::admin::Admin::submit_compaction)) must
+//!   invalidate the drained segments in its observer on [`Db`](crate::Db) once they are gone;
+//!   [`DbReader`](crate::DbReader) reports them through [`WriteObserver::mark_changed`].
 
 use std::ops::{Bound, RangeBounds};
 
@@ -88,11 +91,16 @@ pub trait WriteObserver: Send + 'static {
     fn write(&mut self, _seq: u64, _entries: &[RowEntry]);
 
     /// Marks key `ranges` as changed up to `seq` on [`DbReader`](crate::DbReader) when a new state
-    /// includes L0 writes that the reader did not replay from WAL.
+    /// includes L0 writes that the reader did not replay from WAL, or drops the keys of segments
+    /// that a drain emptied (RFC 0024).
     ///
-    /// Runs strictly before the reader's state and sequence number advance to `seq`. `ranges`
-    /// holds the effective key ranges of the unreplayed L0 SSTs, or `[KeyRange::all()]` when
-    /// SlateDB cannot isolate them.
+    /// Runs strictly before the reader's state and sequence number advance to `seq`. For L0
+    /// writes, `ranges` holds the effective key ranges of the unreplayed L0 SSTs, or
+    /// `[KeyRange::all()]` when SlateDB cannot isolate them. For drains, it holds the key range
+    /// of each drained segment, and `seq` is the new state's sequence number, after its writes:
+    /// a drain advances no sequence number, so snapshots of the older state at that same
+    /// sequence number may still read the drained keys. A compaction of a segment is not
+    /// reported.
     fn mark_changed(&mut self, _seq: u64, _ranges: &[KeyRange<'_>]) {}
 }
 
